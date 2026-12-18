@@ -1,0 +1,62 @@
+====================================================================
+                     hqxDPI v1.0.0 — KULLANIM KILAVUZU
+====================================================================
+
+hqxDPI, Windows için ultra hafif, modern arayüzlü, tek tıkla çalışan
+DPI (Derin Paket İnceleme) koruma ve şifreli DNS aracıdır.
+
+1. NASIL KULLANILIR? (SIFIR .BAT DOSYASI!)
+--------------------------------------------------------------------
+- Herhangi bir .bat dosyası veya komut satırı çalıştırmanıza gerek
+  yoktur.
+- Sadece "hqxDPI.exe" dosyasına çift tıklayın.
+- Yönetici izni (UAC) onayını verdikten sonra ana ekrandaki büyük
+  "KORUMAYI BAŞLAT" butonuna basmanız yeterlidir.
+
+2. OYUN VE ANTİ-CHEAT GÜVENLİĞİ
+--------------------------------------------------------------------
+- hqxDPI varsayılan olarak "Sadece Seçili Siteler (Whitelist)"
+  modunda başlar. Yani yalnızca seçtiğiniz (Discord, Roblox vb.)
+  sitelerin trafiğine dokunur; internetinizin geri kalanı ve
+  oyunlarınız tamamen doğal akışında kalır.
+- Yerleşik Anti-Cheat & Banka Kalkanı sayesinde Riot Vanguard
+  (Valorant, LoL), Steam / VAC Live (CS2), BattlEye, EasyAntiCheat,
+  e-Devlet ve Türk bankalarının trafiği hiçbir modda değiştirilmez.
+- Discord Quests ve oyun içi bağlantılar sorunsuz çalışır.
+
+3. İSS PROFİLİ VE OTOMATİK TEST
+--------------------------------------------------------------------
+- "İSS & DNS" sekmesinden internet sağlayıcınıza uygun profili
+  seçebilir (Genel Türkiye, Superonline Mod 1/2, Kablonet/Vodafone)
+  veya "Otomatik Test Et & En Uygun Profili Bul" butonuyla hattınız
+  için en hızlı çalışan profili otomatik bulabilirsiniz.
+- Varsayılan olarak Şifreli DNS (DoH — Cloudflare 1.1.1.1) etkindir.
+
+4. TEPSİ, BAŞLANGIÇ VE ARKA PLAN SERVİSİ
+--------------------------------------------------------------------
+- Pencereyi (X) ile kapattığınızda uygulama varsayılan olarak
+  tamamen kapanır ve sürücüyü (WinDivert64.sys) temizce durdurur.
+- İsterseniz "Ayarlar & Servis" sekmesinden:
+  * "Çarpıya (X) basınca sistem tepsisine küçült" seçeneğini
+    açabilirsiniz (Spotify tarzı).
+  * "Windows başlangıcında otomatik başlat" seçeneğini açarak
+    bilgisayar açıldığında tepside gizli başlayıp son ayarınızla
+    otomatik devam etmesini sağlayabilirsiniz.
+  * "Servis Olarak Kur & Başlat" butonuyla arka plan Windows servisi
+    kurabilir, tek tıkla "Servisi Durdur & Kaldır" ile silebilirsiniz.
+
+5. TAŞINABİLİR (PORTABLE) KLASÖRÜ BAŞKA YERE TAŞIMA
+--------------------------------------------------------------------
+- Tüm ayarlarınız bu klasördeki "config.json" dosyasında saklanır.
+- Klasörü başka bir diske veya dizine taşıyabilirsiniz.
+- Eğer önceden Windows Servisi kurduysanız ve klasörü taşıdıysanız,
+  hqxDPI bunu otomatik fark eder ve ana ekranda tek tıkla
+  "Servis Yolunu Güncelle" butonunu gösterir.
+
+6. LİSANSLAR
+--------------------------------------------------------------------
+- hqxDPI: Apache License 2.0 (licenses\LICENSE-hqxDPI.txt)
+- WinDivert 2.2: GNU LGPL v3.0 (licenses\LICENSE-WinDivert.txt)
+
+Geliştirici: hqx (hqxDPI)
+====================================================================

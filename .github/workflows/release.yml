@@ -1,0 +1,58 @@
+name: Release hqxDPI (Windows x64 MSVC)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary (MSVC with embedded VersionInfo, Icon & UAC Manifest)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package portable folder
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v1.2.0' }
+          New-Item -ItemType Directory -Force -Path 'dist\hqxDPI' | Out-Null
+          Copy-Item -Path 'hqxDPI\*' -Destination 'dist\hqxDPI\' -Recurse -Force
+          Copy-Item -Path 'target\x86_64-pc-windows-msvc\release\hqxDPI.exe' -Destination 'dist\hqxDPI\hqxDPI.exe' -Force
+          $zipName = "hqxDPI-$tag-portable-win64.zip"
+          Compress-Archive -Path 'dist\hqxDPI' -DestinationPath $zipName -Force
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash
+          "$hash  $zipName" | Out-File -FilePath "$zipName.sha256" -Encoding ascii
+          echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hqxDPI-portable-win64
+          path: |
+            hqxDPI-*.zip
+            hqxDPI-*.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            hqxDPI-*.zip
+            hqxDPI-*.sha256
+          generate_release_notes: true

@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime config & logs
+hqxDPI/config.json
+config.json
+*.log
+*.tmp
+*.zip
+*.rar
+*.7z
+
+# Keep portable drivers & licenses tracked cleanly, ignore local compiled exe in git tree
+hqxDPI/hqxDPI.exe

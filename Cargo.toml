@@ -1,0 +1,36 @@
+[package]
+name = "hqxDPI"
+version = "1.2.0"
+edition = "2021"
+authors = ["hqx"]
+description = "hqxDPI - Ultra-lightweight surgical DPI bypass & encrypted DNS tool for Windows"
+license = "Apache-2.0"
+
+[[bin]]
+name = "hqxDPI"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_Security",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
