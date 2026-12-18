@@ -11,21 +11,25 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_CALL_NOT_IMPLEMENTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+    CloseHandle, GetLastError, LocalFree, ERROR_CALL_NOT_IMPLEMENTED, ERROR_IO_PENDING,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    NO_ERROR, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::{
-    InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR,
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX,
 };
+use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResultEx, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
     CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
@@ -48,8 +52,39 @@ pub const SERVICE_DISPLAY_NAME: &str = "hqxDPI Arka Plan Hizmeti";
 pub const PIPE_NAME: &str = r"\\.\pipe\hqxDPI_Control";
 
 const SERVICE_DESCRIPTION_TEXT: &str = "hqxDPI cerrahi DPI ve şifreli DNS arka plan servisi";
-const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+const PIPE_SDDL_ADMIN_SYSTEM: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
 const PIPE_BUFFER_SIZE: u32 = 65_536;
+
+/// Formats Windows SCM / service Win32 error codes into clear Turkish guidance.
+pub fn format_service_win32_error(prefix: &str, err: u32) -> String {
+    match err {
+        225 | 577 => format!(
+            "{prefix} (kod: {err}): Windows Defender Davranış Kalkanı (Behavior:Win32/Execution.A!ml) imzasız servis kaydını engelledi. Windows Güvenliği > Koruma Geçmişi'nden 'Cihazda izin ver' seçin veya klasörü Dışlamalara ekleyin (ya da servis kurmadan doğrudan Uygulama Modunu kullanın)."
+        ),
+        5 => format!(
+            "{prefix} (kod: 5): Erişim reddedildi. Yönetici iznini veya Windows Güvenliği engellemesini kontrol edin."
+        ),
+        1053 | 1067 => format!(
+            "{prefix} (kod: {err}): Servis başlatılırken güvenlik yazılımı tarafından durduruldu veya yanıt vermedi. Windows Güvenliği > Koruma Geçmişi'ni kontrol edin."
+        ),
+        1072 => format!(
+            "{prefix} (kod: 1072): Servis silinmek üzere işaretli. Açık Hizmetler (services.msc) penceresini kapatıp birkaç saniye sonra tekrar deneyin."
+        ),
+        _ => format!("{prefix} (kod: {err})."),
+    }
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
@@ -297,24 +332,26 @@ fn serve_pipe_client(pipe: HANDLE, runtime: &Arc<Mutex<ServiceRuntime>>) {
 
 fn run_pipe_server(runtime: Arc<Mutex<ServiceRuntime>>) {
     let pipe_w = to_wide_null(PIPE_NAME);
+    let sddl_w = to_wide_null(PIPE_SDDL_ADMIN_SYSTEM);
 
     while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
         let pipe = unsafe {
-            let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
-            let sd_ptr = &mut sd as *mut SECURITY_DESCRIPTOR as *mut c_void;
-            let sa_ptr = if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) != 0
-                && SetSecurityDescriptorDacl(sd_ptr, 1, null(), 0) != 0
-            {
-                Some(SECURITY_ATTRIBUTES {
-                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                    lpSecurityDescriptor: sd_ptr,
-                    bInheritHandle: 0,
-                })
-            } else {
-                None
+            let mut p_sd: PSECURITY_DESCRIPTOR = null_mut();
+            let has_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut p_sd,
+                null_mut(),
+            ) != 0
+                && !p_sd.is_null();
+
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: p_sd,
+                bInheritHandle: 0,
             };
 
-            CreateNamedPipeW(
+            let handle = CreateNamedPipeW(
                 pipe_w.as_ptr(),
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
@@ -322,11 +359,13 @@ fn run_pipe_server(runtime: Arc<Mutex<ServiceRuntime>>) {
                 PIPE_BUFFER_SIZE,
                 PIPE_BUFFER_SIZE,
                 0,
-                sa_ptr
-                    .as_ref()
-                    .map(|sa| sa as *const SECURITY_ATTRIBUTES)
-                    .unwrap_or(null()),
-            )
+                if has_sd { &sa } else { null() },
+            );
+
+            if has_sd {
+                LocalFree(p_sd);
+            }
+            handle
         };
 
         if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
@@ -372,28 +411,12 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
     let config = Arc::new(std::sync::RwLock::new(AppConfig::load()));
     let stats = Arc::new(EngineStats::default());
-    let mut engine = DpiEngine::new(config, Arc::clone(&stats));
-    let running = match engine.start() {
-        Ok(()) => {
-            stats.push_log(
-                LogKind::Info,
-                "hqxDPI Windows servisi başlatıldı ve koruma aktif.",
-            );
-            true
-        }
-        Err(e) => {
-            stats.push_log(
-                LogKind::Error,
-                format!("Servis başlangıcında DPI motoru açılamadı: {e}"),
-            );
-            false
-        }
-    };
+    let engine = DpiEngine::new(config, Arc::clone(&stats));
 
     let runtime = Arc::new(Mutex::new(ServiceRuntime {
         engine,
         stats,
-        running,
+        running: false,
     }));
 
     let pipe_runtime = Arc::clone(&runtime);
@@ -402,7 +425,28 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         .spawn(move || run_pipe_server(pipe_runtime))
         .ok();
 
+    // Report SERVICE_RUNNING immediately so SCM StartServiceW never stalls
+    // while WinDivert64.sys initializes.
     set_service_status(SERVICE_RUNNING, NO_ERROR, 0);
+
+    if let Ok(mut rt) = runtime.lock() {
+        match rt.engine.start() {
+            Ok(()) => {
+                rt.running = true;
+                rt.stats.push_log(
+                    LogKind::Info,
+                    "hqxDPI Windows servisi başlatıldı ve koruma aktif.",
+                );
+            }
+            Err(e) => {
+                rt.running = false;
+                rt.stats.push_log(
+                    LogKind::Error,
+                    format!("Servis başlangıcında DPI motoru açılamadı: {e}"),
+                );
+            }
+        }
+    }
 
     while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(100));
@@ -602,7 +646,7 @@ pub fn install_and_start_service() -> Result<String, String> {
                 let err = GetLastError();
                 CloseServiceHandle(existing);
                 CloseServiceHandle(scm);
-                return Err(format!("Mevcut servis güncellenemedi (kod: {err})."));
+                return Err(format_service_win32_error("Mevcut servis güncellenemedi", err));
             }
             existing
         } else {
@@ -624,7 +668,7 @@ pub fn install_and_start_service() -> Result<String, String> {
             if created.is_null() {
                 let err = GetLastError();
                 CloseServiceHandle(scm);
-                return Err(format!("Windows servisi oluşturulamadı (kod: {err})."));
+                return Err(format_service_win32_error("Windows servisi oluşturulamadı", err));
             }
             created
         };
@@ -649,7 +693,7 @@ pub fn install_and_start_service() -> Result<String, String> {
                 if err != ERROR_SERVICE_ALREADY_RUNNING {
                     CloseServiceHandle(svc);
                     CloseServiceHandle(scm);
-                    return Err(format!("Servis başlatılamadı (kod: {err})."));
+                    return Err(format_service_win32_error("Servis başlatılamadı", err));
                 }
             }
 
@@ -725,32 +769,35 @@ pub fn stop_and_remove_service() -> Result<String, String> {
     Ok("hqxDPI arka plan servisi durduruldu ve kaldırıldı.".to_string())
 }
 
-/// Sends a JSON `IpcRequest` line to `\\.\pipe\hqxDPI_Control` and returns the parsed `IpcResponse`.
-pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
-    let pipe_w = to_wide_null(PIPE_NAME);
-    let mut handle: HANDLE = INVALID_HANDLE_VALUE;
+fn send_ipc_request_to_pipe(
+    pipe_name: &str,
+    req: &IpcRequest,
+    timeout_ms: u32,
+) -> Result<IpcResponse, String> {
+    let pipe_w = to_wide_null(pipe_name);
+    let mut raw_handle: HANDLE = INVALID_HANDLE_VALUE;
 
-    for attempt in 0..4 {
-        handle = unsafe {
+    for attempt in 0..2 {
+        raw_handle = unsafe {
             CreateFileW(
                 pipe_w.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
                 0,
                 null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                 null_mut(),
             )
         };
 
-        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+        if raw_handle != INVALID_HANDLE_VALUE && !raw_handle.is_null() {
             break;
         }
 
         let err = unsafe { GetLastError() };
-        if err == ERROR_PIPE_BUSY && attempt < 3 {
+        if err == ERROR_PIPE_BUSY && attempt == 0 {
             unsafe {
-                WaitNamedPipeW(pipe_w.as_ptr(), 1_500);
+                WaitNamedPipeW(pipe_w.as_ptr(), 400);
             }
             continue;
         }
@@ -758,32 +805,175 @@ pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
         return Err(format!("Servis iletişim kanalına bağlanılamadı (kod: {err})."));
     }
 
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+    if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
         return Err("Servis iletişim kanalı açılamadı.".to_string());
     }
 
-    let mut file = unsafe { File::from_raw_handle(handle as RawHandle) };
+    let handle_guard = HandleGuard(raw_handle);
+    let handle = handle_guard.0;
+
+    let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if ev.is_null() {
+        return Err("IPC bekleme olayı oluşturulamadı.".to_string());
+    }
+    let _ev_guard = HandleGuard(ev);
+
     let mut payload = serde_json::to_string(req)
         .map_err(|e| format!("IPC isteği serileştirilemedi: {e}"))?;
     payload.push('\n');
+    let bytes = payload.as_bytes();
 
-    file.write_all(payload.as_bytes())
-        .map_err(|e| format!("IPC isteği gönderilemedi: {e}"))?;
-    file.flush()
-        .map_err(|e| format!("IPC isteği iletilemedi: {e}"))?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
 
-    let mut reader = BufReader::new(&file);
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .map_err(|e| format!("IPC yanıtı okunamadı: {e}"))?;
+    // 1. Overlapped write with bounded timeout
+    let mut written_total = 0usize;
+    while written_total < bytes.len() {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        if remaining_ms == 0 {
+            return Err(
+                "Servis iletişim zaman aşımı (Windows Güvenliği servisi bekletiyor olabilir)."
+                    .to_string(),
+            );
+        }
 
-    if response_line.trim().is_empty() {
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = ev;
+        unsafe {
+            ResetEvent(ev);
+        }
+
+        let chunk = &bytes[written_total..];
+        let mut transferred: u32 = 0;
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                chunk.as_ptr(),
+                chunk.len() as u32,
+                &mut transferred,
+                &mut ov,
+            )
+        };
+
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(format!("IPC isteği gönderilemedi (kod: {err})."));
+            }
+            let wait_ok = unsafe {
+                GetOverlappedResultEx(handle, &ov, &mut transferred, remaining_ms, 0)
+            };
+            if wait_ok == 0 {
+                let wait_err = unsafe { GetLastError() };
+                unsafe {
+                    CancelIo(handle);
+                }
+                if wait_err == WAIT_TIMEOUT {
+                    return Err(
+                        "Servis iletişim zaman aşımı (Windows Güvenliği servisi bekletiyor olabilir)."
+                            .to_string(),
+                    );
+                }
+                return Err(format!("IPC yazma hatası (kod: {wait_err})."));
+            }
+        }
+
+        if transferred == 0 {
+            return Err("IPC yazma işlemi tamamlanamadı.".to_string());
+        }
+        written_total += transferred as usize;
+    }
+
+    // 2. Overlapped read until newline with bounded timeout
+    let mut response_bytes = Vec::with_capacity(1024);
+    let mut buf = [0u8; 4096];
+    while response_bytes.len() < PIPE_BUFFER_SIZE as usize {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        if remaining_ms == 0 {
+            return Err(
+                "Servis iletişim zaman aşımı (Windows Güvenliği servisi bekletiyor olabilir)."
+                    .to_string(),
+            );
+        }
+
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = ev;
+        unsafe {
+            ResetEvent(ev);
+        }
+
+        let mut read_len: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read_len,
+                &mut ov,
+            )
+        };
+
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                if !response_bytes.is_empty() {
+                    break;
+                }
+                return Err(format!("IPC yanıtı okunamadı (kod: {err})."));
+            }
+            let wait_ok = unsafe {
+                GetOverlappedResultEx(handle, &ov, &mut read_len, remaining_ms, 0)
+            };
+            if wait_ok == 0 {
+                let wait_err = unsafe { GetLastError() };
+                unsafe {
+                    CancelIo(handle);
+                }
+                if wait_err == WAIT_TIMEOUT {
+                    return Err(
+                        "Servis iletişim zaman aşımı (Windows Güvenliği servisi bekletiyor olabilir)."
+                            .to_string(),
+                    );
+                }
+                if !response_bytes.is_empty() {
+                    break;
+                }
+                return Err(format!("IPC okuma hatası (kod: {wait_err})."));
+            }
+        }
+
+        if read_len == 0 {
+            break;
+        }
+        response_bytes.extend_from_slice(&buf[..read_len as usize]);
+        if response_bytes.contains(&b'\n') {
+            break;
+        }
+    }
+
+    let response_line = String::from_utf8_lossy(&response_bytes);
+    let first_line = response_line.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
         return Err("Servis boş IPC yanıtı döndürdü.".to_string());
     }
 
-    serde_json::from_str::<IpcResponse>(response_line.trim())
+    serde_json::from_str::<IpcResponse>(first_line)
         .map_err(|e| format!("IPC yanıtı ayrıştırılamadı: {e}"))
+}
+
+/// Sends a JSON `IpcRequest` line to `\\.\pipe\hqxDPI_Control` with a bounded timeout (ms).
+pub fn send_ipc_request_timeout(req: &IpcRequest, timeout_ms: u32) -> Result<IpcResponse, String> {
+    send_ipc_request_to_pipe(PIPE_NAME, req, timeout_ms)
+}
+
+/// Sends a JSON `IpcRequest` line to `\\.\pipe\hqxDPI_Control` and returns the parsed `IpcResponse`.
+pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
+    send_ipc_request_timeout(req, 2_000)
 }
 
 #[cfg(test)]
@@ -804,5 +994,115 @@ mod tests {
             parse_service_binary_exe(r#""\\?\D:\hqxDPI\hqxDPI.exe" --service"#),
             r"D:\hqxDPI\hqxDPI.exe"
         );
+    }
+
+    #[test]
+    fn formats_defender_and_scm_error_codes() {
+        let msg_225 = format_service_win32_error("Servis başlatılamadı", 225);
+        assert!(msg_225.contains("Behavior:Win32/Execution.A!ml"));
+        assert!(msg_225.contains("225"));
+
+        let msg_1072 = format_service_win32_error("Windows servisi oluşturulamadı", 1072);
+        assert!(msg_1072.contains("1072"));
+        assert!(msg_1072.contains("services.msc"));
+    }
+
+    #[test]
+    fn sddl_admin_system_descriptor_is_valid() {
+        let sddl_w = to_wide_null(PIPE_SDDL_ADMIN_SYSTEM);
+        let mut p_sd: PSECURITY_DESCRIPTOR = null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut p_sd,
+                null_mut(),
+            )
+        };
+        assert_ne!(ok, 0);
+        assert!(!p_sd.is_null());
+        unsafe {
+            LocalFree(p_sd);
+        }
+    }
+
+    #[test]
+    fn overlapped_ipc_roundtrip_and_timeout_work() {
+        let pid = std::process::id();
+        let pipe_name = format!(r"\\.\pipe\hqxDPI_Test_{pid}");
+        let pipe_w = to_wide_null(&pipe_name);
+
+        // 1. Round-trip test
+        let pipe_w_rt = pipe_w.clone();
+        let server_rt = thread::spawn(move || unsafe {
+            let h = CreateNamedPipeW(
+                pipe_w_rt.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                null(),
+            );
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            let _ = ConnectNamedPipe(h, null_mut());
+            let mut f = ManuallyDrop::new(File::from_raw_handle(h as RawHandle));
+            let mut line = String::new();
+            let _ = BufReader::new(&*f).read_line(&mut line);
+            let resp = IpcResponse {
+                ok: true,
+                engine_running: true,
+                message: "ok-test".to_string(),
+                stats: Default::default(),
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            let _ = f.write_all(out.as_bytes());
+            let _ = f.flush();
+            DisconnectNamedPipe(h);
+            CloseHandle(h);
+        });
+
+        thread::sleep(Duration::from_millis(60));
+        let resp = send_ipc_request_to_pipe(&pipe_name, &IpcRequest::GetStatus, 1_500)
+            .expect("round-trip IPC should succeed");
+        assert!(resp.ok);
+        assert!(resp.engine_running);
+        assert_eq!(resp.message, "ok-test");
+        let _ = server_rt.join();
+
+        // 2. Timeout test: server accepts connection but never writes a reply
+        let pipe_name_to = format!(r"\\.\pipe\hqxDPI_Test_Timeout_{pid}");
+        let pipe_w_to = to_wide_null(&pipe_name_to);
+        let server_to = thread::spawn(move || unsafe {
+            let h = CreateNamedPipeW(
+                pipe_w_to.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                null(),
+            );
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            let _ = ConnectNamedPipe(h, null_mut());
+            thread::sleep(Duration::from_millis(700));
+            DisconnectNamedPipe(h);
+            CloseHandle(h);
+        });
+
+        thread::sleep(Duration::from_millis(60));
+        let start = Instant::now();
+        let err = send_ipc_request_to_pipe(&pipe_name_to, &IpcRequest::GetStatus, 250)
+            .expect_err("silent server must time out cleanly");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(err.contains("zaman aşımı"));
+        let _ = server_to.join();
     }
 }

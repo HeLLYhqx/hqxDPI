@@ -1,5 +1,5 @@
 ====================================================================
-                     hqxDPI v1.0.0 — KULLANIM KILAVUZU
+                     hqxDPI v1.2.1 — KULLANIM KILAVUZU
 ====================================================================
 
 hqxDPI, Windows için ultra hafif, modern arayüzlü, tek tıkla çalışan
@@ -44,6 +44,12 @@ DPI (Derin Paket İnceleme) koruma ve şifreli DNS aracıdır.
     otomatik devam etmesini sağlayabilirsiniz.
   * "Servis Olarak Kur & Başlat" butonuyla arka plan Windows servisi
     kurabilir, tek tıkla "Servisi Durdur & Kaldır" ile silebilirsiniz.
+  * Not: İsteğe bağlı Windows Servisi kurulumu sırasında Windows Defender
+    Davranış Kalkanı (Behavior:Win32/Execution.A!ml) imzasız servis kaydı
+    nedeniyle uyarı verirse, Windows Güvenliği > Koruma Geçmişi'nden
+    "Cihazda izin ver" seçebilir veya bu klasörü Dışlamalara ekleyebilirsiniz.
+    Servis kurmak istemezseniz normal Uygulama + Sistem Tepsisi modu da
+    aynı korumayı sağlar.
 
 5. TAŞINABİLİR (PORTABLE) KLASÖRÜ BAŞKA YERE TAŞIMA
 --------------------------------------------------------------------

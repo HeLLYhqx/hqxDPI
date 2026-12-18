@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -11,14 +11,15 @@ use eframe::egui::{
 
 use crate::config::{
     exe_dir, AppConfig, CustomDpiParams, DnsMode, DohProvider, EngineStats, FilterMode,
-    IpcRequest, IspProfile, LogKind, PortRedirectProvider, StatsSnapshot, PRESET_DISCORD_DOMAINS,
-    PRESET_ROBLOX_DOMAINS, PRESET_SOCIAL_TOOLS_DOMAINS, PROTECTED_ANTICHEAT_AND_BANK_DOMAINS,
+    IpcRequest, IpcResponse, IspProfile, LogKind, PortRedirectProvider, StatsSnapshot,
+    PRESET_DISCORD_DOMAINS, PRESET_ROBLOX_DOMAINS, PRESET_SOCIAL_TOOLS_DOMAINS,
+    PROTECTED_ANTICHEAT_AND_BANK_DOMAINS,
 };
 use crate::dpi_engine::DpiEngine;
 use crate::profile_tester::{run_auto_profile_test, ProfileTestResult};
 use crate::service_ipc::{
-    install_and_start_service, is_service_path_outdated, query_service_state, send_ipc_request,
-    stop_and_remove_service, ServiceState,
+    install_and_start_service, is_service_path_outdated, query_service_state,
+    send_ipc_request_timeout, stop_and_remove_service, ServiceState,
 };
 use crate::startup::{
     apply_win11_titlebar_theme, find_main_app_hwnd, hide_hwnd_win32, is_hwnd_iconic,
@@ -31,7 +32,7 @@ use crate::ui_widgets::{
     theme_toggle_button, traffic_pipeline_card, InputIcon, NavIcon, Palette,
 };
 
-const APP_VERSION: &str = "1.2.0";
+const APP_VERSION: &str = "1.2.1";
 const SPARK_LEN: usize = 24;
 
 /// Launches the native `hqxDPI` desktop GUI window.
@@ -222,6 +223,32 @@ struct ToastNotice {
     created_at: Instant,
 }
 
+enum BgTaskMsg {
+    ServiceOpFinished {
+        toast_err: bool,
+        message: String,
+        state: ServiceState,
+        outdated: Option<String>,
+        ipc_status: Option<IpcResponse>,
+    },
+    ServiceStatePolled {
+        state: ServiceState,
+        outdated: Option<String>,
+        ipc_status: Option<IpcResponse>,
+    },
+    StartupOpFinished {
+        enabled: bool,
+        result: Result<(), String>,
+    },
+    ProtectionOpFinished {
+        from_service: bool,
+        result: Result<(bool, Option<StatsSnapshot>, Option<String>), String>,
+    },
+    ConfigReloaded {
+        result: Result<IpcResponse, String>,
+    },
+}
+
 struct HqxDpiApp {
     config: Arc<RwLock<AppConfig>>,
     stats: Arc<EngineStats>,
@@ -262,6 +289,15 @@ struct HqxDpiApp {
     service_stats: StatsSnapshot,
     outdated_service_path: Option<String>,
     last_service_poll: Instant,
+
+    // Non-blocking background task channel (prevents any UI thread freeze)
+    bg_tx: Sender<BgTaskMsg>,
+    bg_rx: Receiver<BgTaskMsg>,
+    service_busy: bool,
+    service_busy_text: &'static str,
+    service_poll_inflight: bool,
+    startup_busy: bool,
+    protection_busy: bool,
 
     // Site list UI state
     new_domain_input: String,
@@ -308,7 +344,7 @@ impl HqxDpiApp {
         let mut initial_toast: Option<ToastNotice> = None;
 
         if service_state == ServiceState::Running {
-            if let Ok(resp) = send_ipc_request(&IpcRequest::GetStatus) {
+            if let Ok(resp) = send_ipc_request_timeout(&IpcRequest::GetStatus, 1_200) {
                 service_engine_running = resp.engine_running;
                 service_stats = resp.stats;
             }
@@ -368,6 +404,8 @@ impl HqxDpiApp {
             "WinDivert 2.2 — GNU LGPL v3.0\nhttps://github.com/basil00/WinDivert\n\nDosya: licenses\\LICENSE-WinDivert.txt",
         );
 
+        let (bg_tx, bg_rx) = mpsc::channel();
+
         Self {
             config,
             stats,
@@ -400,6 +438,13 @@ impl HqxDpiApp {
             service_stats,
             outdated_service_path,
             last_service_poll: Instant::now(),
+            bg_tx,
+            bg_rx,
+            service_busy: false,
+            service_busy_text: "",
+            service_poll_inflight: false,
+            startup_busy: false,
+            protection_busy: false,
             new_domain_input: String::new(),
             domain_search: String::new(),
             testing_profiles: false,
@@ -510,7 +555,7 @@ impl HqxDpiApp {
         }
     }
 
-    fn persist_and_notify_config(&mut self) {
+    fn persist_and_notify_config(&mut self, ctx: &egui::Context) {
         let save_res = self
             .config
             .read()
@@ -523,125 +568,197 @@ impl HqxDpiApp {
         }
 
         if self.is_service_mode() {
-            match send_ipc_request(&IpcRequest::ReloadConfig) {
-                Ok(resp) => {
-                    self.service_engine_running = resp.engine_running;
-                    self.service_stats = resp.stats;
-                }
-                Err(err) => {
-                    self.set_toast(true, format!("Servise ayar iletilemedi: {err}"));
-                }
-            }
+            let tx = self.bg_tx.clone();
+            let wake_ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("hqxDPI-ipc-reload".to_string())
+                .spawn(move || {
+                    let result = send_ipc_request_timeout(&IpcRequest::ReloadConfig, 1_500);
+                    let _ = tx.send(BgTaskMsg::ConfigReloaded { result });
+                    wake_ctx.request_repaint();
+                })
+                .ok();
         } else if let Ok(mut eng) = self.engine.lock() {
             eng.notify_config_changed();
         }
     }
 
-    fn toggle_protection(&mut self) {
+    fn toggle_protection(&mut self, ctx: &egui::Context) {
+        if self.protection_busy || self.service_busy {
+            return;
+        }
+        self.protection_busy = true;
+
+        let tx = self.bg_tx.clone();
+        let wake_ctx = ctx.clone();
+
         if self.is_service_mode() {
             let req = if self.service_engine_running {
                 IpcRequest::Stop
             } else {
                 IpcRequest::Start
             };
-            match send_ipc_request(&req) {
-                Ok(resp) => {
-                    self.service_engine_running = resp.engine_running;
-                    self.service_stats = resp.stats;
-                    if let Ok(mut cfg) = self.config.write() {
-                        cfg.last_engine_running = resp.engine_running;
-                        let _ = cfg.save();
-                    }
-                    if !resp.ok && !resp.message.is_empty() {
-                        self.set_toast(true, resp.message);
-                    }
-                }
-                Err(err) => {
-                    self.set_toast(true, format!("Servis komutu başarısız: {err}"));
-                }
-            }
+            std::thread::Builder::new()
+                .name("hqxDPI-toggle-prot".to_string())
+                .spawn(move || {
+                    let result = match send_ipc_request_timeout(&req, 2_000) {
+                        Ok(resp) => {
+                            let warn = if !resp.ok && !resp.message.is_empty() {
+                                Some(resp.message)
+                            } else {
+                                None
+                            };
+                            Ok((resp.engine_running, Some(resp.stats), warn))
+                        }
+                        Err(err) => Err(format!("Servis komutu başarısız: {err}")),
+                    };
+                    let _ = tx.send(BgTaskMsg::ProtectionOpFinished {
+                        from_service: true,
+                        result,
+                    });
+                    wake_ctx.request_repaint();
+                })
+                .ok();
         } else {
-            let result = match self.engine.lock() {
-                Ok(mut eng) => {
-                    if eng.is_running() {
-                        eng.stop();
-                        Ok(false)
-                    } else {
-                        eng.start().map(|()| true)
-                    }
-                }
-                Err(_) => Err("Motor kilidi alınamadı.".to_string()),
-            };
-
-            match result {
-                Ok(now_running) => {
-                    if let Ok(mut cfg) = self.config.write() {
-                        cfg.last_engine_running = now_running;
-                        let _ = cfg.save();
-                    }
-                }
-                Err(err) => {
-                    self.set_toast(true, format!("Koruma başlatılamadı: {err}"));
-                }
-            }
+            let engine = Arc::clone(&self.engine);
+            std::thread::Builder::new()
+                .name("hqxDPI-toggle-prot".to_string())
+                .spawn(move || {
+                    let result = match engine.lock() {
+                        Ok(mut eng) => {
+                            if eng.is_running() {
+                                eng.stop();
+                                Ok((false, None, None))
+                            } else {
+                                eng.start()
+                                    .map(|()| (true, None, None))
+                                    .map_err(|err| format!("Koruma başlatılamadı: {err}"))
+                            }
+                        }
+                        Err(_) => Err("Motor kilidi alınamadı.".to_string()),
+                    };
+                    let _ = tx.send(BgTaskMsg::ProtectionOpFinished {
+                        from_service: false,
+                        result,
+                    });
+                    wake_ctx.request_repaint();
+                })
+                .ok();
         }
-
-        self.sync_tray_icon();
     }
 
-    fn refresh_service_state(&mut self) {
-        self.service_state = query_service_state();
-        self.outdated_service_path = is_service_path_outdated();
-        if self.service_state == ServiceState::Running {
-            if let Ok(mut eng) = self.engine.try_lock() {
-                if eng.is_running() {
-                    eng.stop();
-                }
-            }
-            if let Ok(resp) = send_ipc_request(&IpcRequest::GetStatus) {
-                self.service_engine_running = resp.engine_running;
-                self.service_stats = resp.stats;
-            }
-        } else {
-            self.service_engine_running = false;
+    fn spawn_service_refresh(&mut self, ctx: &egui::Context) {
+        if self.service_poll_inflight || self.service_busy {
+            return;
         }
+        self.service_poll_inflight = true;
         self.last_service_poll = Instant::now();
-        self.sync_tray_icon();
+
+        let tx = self.bg_tx.clone();
+        let wake_ctx = ctx.clone();
+
+        std::thread::Builder::new()
+            .name("hqxDPI-svc-poll".to_string())
+            .spawn(move || {
+                let state = query_service_state();
+                let outdated = is_service_path_outdated();
+                let ipc_status = if state == ServiceState::Running {
+                    send_ipc_request_timeout(&IpcRequest::GetStatus, 800).ok()
+                } else {
+                    None
+                };
+                let _ = tx.send(BgTaskMsg::ServiceStatePolled {
+                    state,
+                    outdated,
+                    ipc_status,
+                });
+                wake_ctx.request_repaint();
+            })
+            .ok();
     }
 
-    fn handle_install_or_update_service(&mut self) {
-        if let Ok(mut eng) = self.engine.lock() {
-            if eng.is_running() {
-                eng.stop();
-            }
+    fn handle_install_or_update_service(&mut self, ctx: &egui::Context) {
+        if self.service_busy {
+            return;
         }
         if let Ok(cfg) = self.config.read() {
             let _ = cfg.save();
         }
 
-        match install_and_start_service() {
-            Ok(msg) => {
-                self.refresh_service_state();
-                self.set_toast(false, msg);
-            }
-            Err(err) => {
-                self.refresh_service_state();
-                self.set_toast(true, format!("Servis kurulum hatası: {err}"));
-            }
-        }
+        self.service_busy = true;
+        self.service_busy_text = "Servis kuruluyor ve başlatılıyor...";
+
+        let engine = Arc::clone(&self.engine);
+        let tx = self.bg_tx.clone();
+        let wake_ctx = ctx.clone();
+
+        std::thread::Builder::new()
+            .name("hqxDPI-svc-install".to_string())
+            .spawn(move || {
+                if let Ok(mut eng) = engine.lock() {
+                    if eng.is_running() {
+                        eng.stop();
+                    }
+                }
+                let op_res = install_and_start_service();
+                let state = query_service_state();
+                let outdated = is_service_path_outdated();
+                let ipc_status = if state == ServiceState::Running {
+                    send_ipc_request_timeout(&IpcRequest::GetStatus, 1_200).ok()
+                } else {
+                    None
+                };
+                let (toast_err, message) = match op_res {
+                    Ok(msg) => (false, msg),
+                    Err(err) => (true, format!("Servis kurulum hatası: {err}")),
+                };
+                let _ = tx.send(BgTaskMsg::ServiceOpFinished {
+                    toast_err,
+                    message,
+                    state,
+                    outdated,
+                    ipc_status,
+                });
+                wake_ctx.request_repaint();
+            })
+            .ok();
     }
 
-    fn handle_remove_service(&mut self) {
-        match stop_and_remove_service() {
-            Ok(msg) => {
-                self.refresh_service_state();
-                self.set_toast(false, msg);
-            }
-            Err(err) => {
-                self.refresh_service_state();
-                self.set_toast(true, format!("Servis kaldırma hatası: {err}"));
-            }
+    fn handle_remove_service(&mut self, ctx: &egui::Context) {
+        if self.service_busy {
+            return;
         }
+        self.service_busy = true;
+        self.service_busy_text = "Servis durduruluyor ve kaldırılıyor...";
+
+        let tx = self.bg_tx.clone();
+        let wake_ctx = ctx.clone();
+
+        std::thread::Builder::new()
+            .name("hqxDPI-svc-remove".to_string())
+            .spawn(move || {
+                let op_res = stop_and_remove_service();
+                let state = query_service_state();
+                let outdated = is_service_path_outdated();
+                let ipc_status = if state == ServiceState::Running {
+                    send_ipc_request_timeout(&IpcRequest::GetStatus, 800).ok()
+                } else {
+                    None
+                };
+                let (toast_err, message) = match op_res {
+                    Ok(msg) => (false, msg),
+                    Err(err) => (true, format!("Servis kaldırma hatası: {err}")),
+                };
+                let _ = tx.send(BgTaskMsg::ServiceOpFinished {
+                    toast_err,
+                    message,
+                    state,
+                    outdated,
+                    ipc_status,
+                });
+                wake_ctx.request_repaint();
+            })
+            .ok();
     }
 
     fn start_auto_profile_test(&mut self, ctx: &egui::Context) {
@@ -686,7 +803,7 @@ impl HqxDpiApp {
             .ok();
     }
 
-    fn poll_profile_test_results(&mut self) {
+    fn poll_profile_test_results(&mut self, ctx: &egui::Context) {
         if !self.testing_profiles {
             return;
         }
@@ -711,7 +828,7 @@ impl HqxDpiApp {
                 if let Ok(mut cfg) = self.config.write() {
                     cfg.isp_profile = winner.profile;
                 }
-                self.persist_and_notify_config();
+                self.persist_and_notify_config(ctx);
                 let ms_text = winner
                     .latency_ms
                     .map(|m| format!("{m} ms"))
@@ -778,7 +895,7 @@ impl HqxDpiApp {
         for ev in pending {
             match ev {
                 TrayEvent::ShowWindow => self.show_and_focus_window(ctx),
-                TrayEvent::ToggleProtection => self.toggle_protection(),
+                TrayEvent::ToggleProtection => self.toggle_protection(ctx),
                 TrayEvent::ExitApp => {
                     self.force_exit = true;
                     self.exit_process_immediately();
@@ -786,22 +903,130 @@ impl HqxDpiApp {
             }
         }
 
-        self.poll_profile_test_results();
+        // Drain completed async background tasks (service ops, IPC polls, startup, toggle)
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgTaskMsg::ServiceOpFinished {
+                    toast_err,
+                    message,
+                    state,
+                    outdated,
+                    ipc_status,
+                } => {
+                    self.service_busy = false;
+                    self.service_busy_text = "";
+                    self.service_state = state;
+                    self.outdated_service_path = outdated;
+                    if let Some(resp) = ipc_status {
+                        self.service_engine_running = resp.engine_running;
+                        self.service_stats = resp.stats;
+                    } else if state != ServiceState::Running {
+                        self.service_engine_running = false;
+                    }
+                    self.last_service_poll = Instant::now();
+                    self.sync_tray_icon();
+                    self.set_toast(toast_err, message);
+                }
+                BgTaskMsg::ServiceStatePolled {
+                    state,
+                    outdated,
+                    ipc_status,
+                } => {
+                    self.service_poll_inflight = false;
+                    self.service_state = state;
+                    self.outdated_service_path = outdated;
+                    if state == ServiceState::Running {
+                        if let Ok(mut eng) = self.engine.try_lock() {
+                            if eng.is_running() {
+                                eng.stop();
+                            }
+                        }
+                        if let Some(resp) = ipc_status {
+                            self.service_engine_running = resp.engine_running;
+                            self.service_stats = resp.stats;
+                        }
+                    } else {
+                        self.service_engine_running = false;
+                    }
+                    self.last_service_poll = Instant::now();
+                    self.sync_tray_icon();
+                }
+                BgTaskMsg::StartupOpFinished { enabled, result } => {
+                    self.startup_busy = false;
+                    match result {
+                        Ok(()) => {
+                            if let Ok(mut cfg) = self.config.write() {
+                                cfg.run_at_startup = enabled;
+                            }
+                            self.persist_and_notify_config(ctx);
+                            self.set_toast(
+                                false,
+                                if enabled {
+                                    "Windows başlangıcında otomatik başlatma açıldı."
+                                } else {
+                                    "Windows başlangıcında otomatik başlatma kapatıldı."
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            self.set_toast(true, format!("Başlangıç ayarı uygulanamadı: {err}"));
+                        }
+                    }
+                }
+                BgTaskMsg::ProtectionOpFinished {
+                    from_service,
+                    result,
+                } => {
+                    self.protection_busy = false;
+                    match result {
+                        Ok((now_running, maybe_stats, maybe_warn)) => {
+                            if from_service {
+                                self.service_engine_running = now_running;
+                                if let Some(st) = maybe_stats {
+                                    self.service_stats = st;
+                                }
+                            }
+                            if let Ok(mut cfg) = self.config.write() {
+                                cfg.last_engine_running = now_running;
+                                let _ = cfg.save();
+                            }
+                            if let Some(warn) = maybe_warn {
+                                self.set_toast(true, warn);
+                            }
+                        }
+                        Err(err) => self.set_toast(true, err),
+                    }
+                    self.sync_tray_icon();
+                }
+                BgTaskMsg::ConfigReloaded { result } => match result {
+                    Ok(resp) => {
+                        self.service_engine_running = resp.engine_running;
+                        self.service_stats = resp.stats;
+                        self.sync_tray_icon();
+                    }
+                    Err(err) => {
+                        self.set_toast(true, format!("Servise ayar iletilemedi: {err}"));
+                    }
+                },
+            }
+        }
+
+        self.poll_profile_test_results(ctx);
 
         if self.is_service_mode()
             && !self.window_hidden.load(Ordering::Relaxed)
             && self.last_service_poll.elapsed() >= Duration::from_secs(3)
         {
-            if let Ok(resp) = send_ipc_request(&IpcRequest::GetStatus) {
-                self.service_engine_running = resp.engine_running;
-                self.service_stats = resp.stats;
-                self.sync_tray_icon();
-            }
-            self.last_service_poll = Instant::now();
+            self.spawn_service_refresh(ctx);
         }
 
         if let Some(toast) = &self.toast {
-            if toast.created_at.elapsed() >= Duration::from_secs(5) {
+            let ttl = if toast.is_error {
+                Duration::from_secs(12)
+            } else {
+                Duration::from_secs(5)
+            };
+            if toast.created_at.elapsed() >= ttl {
                 self.toast = None;
             }
         }
@@ -947,7 +1172,8 @@ impl HqxDpiApp {
                     if let Ok(mut cfg) = self.config.write() {
                         cfg.dark_mode = !cfg.dark_mode;
                     }
-                    self.persist_and_notify_config();
+                    let ctx = ui.ctx().clone();
+                    self.persist_and_notify_config(&ctx);
                 }
 
                 // Quick Protection Toggle Pill (accessible from ANY tab!)
@@ -965,7 +1191,8 @@ impl HqxDpiApp {
                                 if active { p.emerald } else { p.text_muted },
                             ));
                             if ios_switch(ui, &mut quick_on, p.emerald, p).changed() {
-                                self.toggle_protection();
+                                let ctx = ui.ctx().clone();
+                                self.toggle_protection(&ctx);
                             }
                         });
                     });
@@ -1129,7 +1356,7 @@ impl HqxDpiApp {
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.active_tab = tab;
                             if tab == ActiveTab::SettingsService {
-                                self.refresh_service_state();
+                                self.spawn_service_refresh(ctx);
                             }
                         }
                         ui.add_space(3.0);
@@ -1209,7 +1436,7 @@ impl HqxDpiApp {
                         if ui.add(btn).clicked() {
                             self.active_tab = tab;
                             if tab == ActiveTab::SettingsService {
-                                self.refresh_service_state();
+                                self.spawn_service_refresh(ctx);
                             }
                         }
                     }
@@ -1233,11 +1460,13 @@ impl HqxDpiApp {
             .inner_margin(Margin::symmetric(14, 9))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(semibold(&toast.text, 12.5, fg));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                         if ui.small_button("×").clicked() {
                             self.toast = None;
                         }
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            ui.add(egui::Label::new(semibold(&toast.text, 12.2, fg)).wrap());
+                        });
                     });
                 });
             });
@@ -1264,8 +1493,9 @@ impl HqxDpiApp {
                         let btn = egui::Button::new(semibold("Servis Yolunu Güncelle", 11.8, Color32::WHITE))
                             .fill(p.amber)
                             .corner_radius(CornerRadius::same(8));
-                        if ui.add(btn).clicked() {
-                            self.handle_install_or_update_service();
+                        if ui.add_enabled(!self.service_busy, btn).clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.handle_install_or_update_service(&ctx);
                         }
                     });
                 });
@@ -1443,7 +1673,8 @@ impl HqxDpiApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(4.0);
                         if quantum_shield_orb(ui, active, service_mode, p).clicked() {
-                            self.toggle_protection();
+                            let ctx = ui.ctx().clone();
+                            self.toggle_protection(&ctx);
                         }
                         ui.add_space(10.0);
 
@@ -1472,7 +1703,8 @@ impl HqxDpiApp {
                             .corner_radius(CornerRadius::same(10))
                             .min_size(Vec2::new((width - 56.0).clamp(160.0, 220.0), 36.0));
                         if ui.add(cta).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.toggle_protection();
+                            let ctx = ui.ctx().clone();
+                            self.toggle_protection(&ctx);
                         }
 
                         ui.add_space(10.0);
@@ -1745,7 +1977,8 @@ impl HqxDpiApp {
         });
 
         if config_changed {
-            self.persist_and_notify_config();
+            let ctx = ui.ctx().clone();
+            self.persist_and_notify_config(&ctx);
         }
     }
 }
@@ -2035,7 +2268,8 @@ impl HqxDpiApp {
         });
 
         if config_changed {
-            self.persist_and_notify_config();
+            let ctx = ui.ctx().clone();
+            self.persist_and_notify_config(&ctx);
         }
     }
 }
@@ -2096,27 +2330,27 @@ impl HqxDpiApp {
         });
 
         if let Some(enable) = startup_req {
-            match set_startup_enabled(enable) {
-                Ok(()) => {
-                    if let Ok(mut cfg) = self.config.write() {
-                        cfg.run_at_startup = enable;
-                    }
-                    config_changed = true;
-                    self.set_toast(
-                        false,
-                        if enable {
-                            "Windows başlangıcında otomatik başlatma açıldı."
-                        } else {
-                            "Windows başlangıcında otomatik başlatma kapatıldı."
-                        },
-                    );
-                }
-                Err(err) => self.set_toast(true, format!("Başlangıç ayarı uygulanamadı: {err}")),
+            if !self.startup_busy {
+                self.startup_busy = true;
+                let tx = self.bg_tx.clone();
+                let wake_ctx = ui.ctx().clone();
+                std::thread::Builder::new()
+                    .name("hqxDPI-startup-op".to_string())
+                    .spawn(move || {
+                        let result = set_startup_enabled(enable);
+                        let _ = tx.send(BgTaskMsg::StartupOpFinished {
+                            enabled: enable,
+                            result,
+                        });
+                        wake_ctx.request_repaint();
+                    })
+                    .ok();
             }
         }
 
         if config_changed {
-            self.persist_and_notify_config();
+            let ctx = ui.ctx().clone();
+            self.persist_and_notify_config(&ctx);
         }
 
         ui.add_space(14.0);
@@ -2128,8 +2362,9 @@ impl HqxDpiApp {
                     let ref_btn = egui::Button::new(regular("Yenile", 11.5, p.text_secondary))
                         .fill(p.bg_card_alt)
                         .corner_radius(CornerRadius::same(7));
-                    if ui.add(ref_btn).clicked() {
-                        self.refresh_service_state();
+                    if ui.add_enabled(!self.service_busy, ref_btn).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.spawn_service_refresh(&ctx);
                     }
                 });
             });
@@ -2147,7 +2382,12 @@ impl HqxDpiApp {
                 ServiceState::NotInstalled => ("● Kurulu Değil", p.text_muted, p.bg_card_alt),
                 ServiceState::Unknown => ("● Durum Bilinmiyor", p.cyan, p.cyan_soft),
             };
-            pill_badge(ui, st_txt, st_fg, st_bg);
+            ui.horizontal_wrapped(|ui| {
+                pill_badge(ui, st_txt, st_fg, st_bg);
+                if self.service_busy {
+                    pill_badge(ui, self.service_busy_text, p.cyan, p.cyan_soft);
+                }
+            });
 
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
@@ -2156,8 +2396,9 @@ impl HqxDpiApp {
                         .fill(p.emerald)
                         .corner_radius(CornerRadius::same(9))
                         .min_size(Vec2::new(205.0, 38.0));
-                if ui.add(install_btn).clicked() {
-                    self.handle_install_or_update_service();
+                if ui.add_enabled(!self.service_busy, install_btn).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.handle_install_or_update_service(&ctx);
                 }
 
                 let remove_btn = egui::Button::new(semibold("Servisi Durdur & Kaldır", 12.5, p.rose))
@@ -2166,10 +2407,14 @@ impl HqxDpiApp {
                     .corner_radius(CornerRadius::same(9))
                     .min_size(Vec2::new(195.0, 38.0));
                 if ui
-                    .add_enabled(self.service_state != ServiceState::NotInstalled, remove_btn)
+                    .add_enabled(
+                        !self.service_busy && self.service_state != ServiceState::NotInstalled,
+                        remove_btn,
+                    )
                     .clicked()
                 {
-                    self.handle_remove_service();
+                    let ctx = ui.ctx().clone();
+                    self.handle_remove_service(&ctx);
                 }
             });
         });

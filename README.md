@@ -45,6 +45,7 @@ VirusTotal'de `Trojan:Win32/Wacatac.B!ml`, `ML.Attribute` veya `malicious_confid
 1. **Ağ Paket Katmanı (`WinDivert`):** Uygulama, İSS DPI engellerini aşmak için Microsoft dijital imzalı açık kaynaklı `WinDivert64.sys` sürücüsünü kullanır.
 2. **Yönetici & Servis API'leri:** Kullanıcı dostu tek tıkla Windows Servisi kurma (`CreateServiceW`), başlangıç görevi ekleme (`schtasks.exe`) ve şifreli DNS (`WinHttp`) fonksiyonları aynı `.exe` içinde yer alır.
 3. **Yeni ve İmzasız Rust Derlemesi:** Yeni derlenen imzasız Rust/Go uygulamaları, bulut geçmişi oluşana kadar bazı yapay zeka filtrelerinde yanlış alarm üretebilir.
+4. **Servis Kurulumunda `Behavior:Win32/Execution.A!ml` Uyarısı:** İsteğe bağlı **"Servis Olarak Kur & Başlat"** butonuna basıldığında imzasız `.exe` kendi kendini Windows Servisi (`LocalSystem`) olarak kaydettiği için Windows Defender Davranış Kalkanı yanlışlıkla uyarı verebilir. Bu durumda *Windows Güvenliği → Koruma Geçmişi* üzerinden **"Cihazda izin ver"** seçebilir veya `hqxDPI` klasörünü Dışlamalara ekleyebilirsiniz. İsterseniz servis kurmadan doğrudan normal **Uygulama + Sistem Tepsisi** modunu da kullanabilirsiniz.
 
 ### 3. Kendim Nasıl Doğrulayabilirim?
 * **Tüm kaynak kod açıktır:** `src/` klasöründeki tüm Rust kodlarını satır satır inceleyebilirsiniz.

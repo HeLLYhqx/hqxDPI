@@ -1,6 +1,6 @@
 [package]
 name = "hqxDPI"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 authors = ["hqx"]
 description = "hqxDPI - Ultra-lightweight surgical DPI bypass & encrypted DNS tool for Windows"
@@ -22,6 +22,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Pipes",
     "Win32_System_IO",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",

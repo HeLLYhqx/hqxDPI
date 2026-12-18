@@ -30,7 +30,7 @@ jobs:
       - name: Package portable folder
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v1.2.0' }
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v1.2.1' }
           New-Item -ItemType Directory -Force -Path 'dist\hqxDPI' | Out-Null
           Copy-Item -Path 'hqxDPI\*' -Destination 'dist\hqxDPI\' -Recurse -Force
           Copy-Item -Path 'target\x86_64-pc-windows-msvc\release\hqxDPI.exe' -Destination 'dist\hqxDPI\hqxDPI.exe' -Force
