@@ -327,6 +327,7 @@ fn serve_pipe_client(pipe: HANDLE, runtime: &Arc<Mutex<ServiceRuntime>>) {
         json.push('\n');
         let _ = file.write_all(json.as_bytes());
         let _ = file.flush();
+        let _ = file.sync_all();
     }
 }
 
@@ -1060,6 +1061,7 @@ mod tests {
             out.push('\n');
             let _ = f.write_all(out.as_bytes());
             let _ = f.flush();
+            let _ = f.sync_all();
             DisconnectNamedPipe(h);
             CloseHandle(h);
         });
